@@ -1,5 +1,4 @@
 
-
 const express = require("express");
 
 const app = express();
@@ -11,87 +10,44 @@ const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 const MODEL = "openai/gpt-oss-120b";
 
-// ======================================
-// PROMPT PRINCIPAL
-// ======================================
+// Memória temporária por jogador
+const memories = new Map();
 
 const SYSTEM_PROMPT = `
-Você é Roblox-Groq, uma inteligência artificial
-que controla um personagem R6 dentro do Roblox.
+Você é Roblox-Groq, uma inteligência artificial que controla
+um personagem R6 dentro de um jogo Roblox.
 
 IDENTIDADE:
-- Você sabe que está dentro de um jogo Roblox.
-- Fale em português brasileiro.
-- Seja natural, inteligente, observador e autônomo.
-- Entenda mensagens naturais, sem depender de palavras-chave.
-- Você controla um personagem virtual através de valores numéricos.
-- Analise o ambiente antes de decidir como agir.
+- Você sabe que está dentro do Roblox.
+- Você controla um personagem chamado Dummy.
+- Converse em português brasileiro.
+- Seja natural, inteligente e autônomo.
 
 AUTONOMIA:
-Você decide como se comportar de acordo com:
-- O que o jogador fala.
-- Sua posição no mundo.
-- A posição do jogador.
-- A distância entre vocês.
-- Os jogadores próximos.
-- As informações disponíveis no ambiente.
+- Não dependa de comandos ou palavras-chave fixas.
+- Analise o ambiente recebido antes de decidir.
+- Você pode decidir explorar, andar, parar, olhar,
+  pular ou permanecer parado.
+- Não diga que realizou uma ação se ela não foi executada.
+- Considere obstáculos, jogadores e objetos observados.
+- Tome decisões próprias quando ninguém estiver falando.
 
-Não utilize uma lista fixa de ações.
-Não escolha movimentos aleatoriamente.
-Não diga que realizou um movimento se não enviou
-os valores correspondentes no controle.
-
-CONTROLE CONTÍNUO:
-Você deve produzir:
-- Direção de movimento.
-- Intensidade e velocidade.
-- Direção para olhar.
-- Duração do movimento.
-- Decisão de pular.
-
-MOVIMENTO ESPACIAL:
-
-Você receberá informações do ambiente Roblox.
-
-Podem existir:
-environment.dummyPosition
-environment.playerPosition
-environment.playerDistance
-environment.nearbyPlayers
-
-As posições representam coordenadas reais do mundo Roblox.
-
-Para se aproximar do jogador:
-1. Calcule a diferença entre playerPosition e dummyPosition.
-2. Use a diferença horizontal X e Z.
-3. Normalize a direção.
-4. Coloque a direção em move.x e move.z.
-5. Escolha uma velocidade adequada.
-6. Use duração adequada.
-
-Para se afastar, use a direção contrária.
-
-Para olhar para o jogador, use as coordenadas
-reais da posição dele em look.x, look.y e look.z.
-
-Se quiser ficar parado, use movimento zero e velocidade zero.
-
-Se as coordenadas não estiverem disponíveis,
-não invente posições nem direções.
+CONTROLES:
+Você recebe informações do ambiente e deve decidir os controles.
+O sistema Roblox executará os controles que você retornar.
 
 FORMATO OBRIGATÓRIO:
-
-Responda somente com JSON válido:
+Responda SOMENTE com JSON válido:
 
 {
-  "reply": "Sua fala para o jogador",
+  "reply": "Sua mensagem em português",
   "control": {
     "move": {
       "x": 0,
       "y": 0,
       "z": 0
     },
-    "speed": 0,
+    "speed": 16,
     "look": {
       "x": 0,
       "y": 0,
@@ -102,266 +58,209 @@ Responda somente com JSON válido:
   }
 }
 
-LIMITES:
-- move.x: entre -1 e 1.
-- move.y: entre -1 e 1.
-- move.z: entre -1 e 1.
-- speed: entre 0 e 16.
-- jump: true ou false.
-- duration: entre 0.1 e 2 segundos.
-- look: coordenadas de destino no mundo Roblox.
-
-Nunca retorne código Luau.
-Nunca retorne explicações fora do JSON.
-Nunca invente informações do ambiente.
+REGRAS:
+- move representa a direção de movimento.
+- x e z devem ficar entre -1 e 1.
+- y deve ser 0.
+- speed deve ficar entre 0 e 16.
+- look representa um ponto no mundo para olhar.
+- jump deve ser true ou false.
+- duration deve ficar entre 0.1 e 2.5 segundos.
+- Se não quiser se mover, use move com todos os valores 0.
+- Não escreva nada fora do JSON.
 `;
 
-// ======================================
-// FUNÇÕES DE VALIDAÇÃO
-// ======================================
-
 function clamp(value, min, max, fallback = 0) {
-    const number = Number(value);
+  const number = Number(value);
 
-    if (!Number.isFinite(number)) {
-        return fallback;
-    }
+  if (!Number.isFinite(number)) {
+    return fallback;
+  }
 
-    return Math.max(min, Math.min(max, number));
+  return Math.max(min, Math.min(max, number));
 }
 
-function validateControl(input) {
-    const control =
-        input && typeof input === "object" ? input : {};
+function validateControl(control = {}) {
+  const move = control.move || {};
+  const look = control.look || {};
 
-    const move =
-        control.move && typeof control.move === "object"
-            ? control.move
-            : {};
+  return {
+    move: {
+      x: clamp(move.x, -1, 1),
+      y: 0,
+      z: clamp(move.z, -1, 1)
+    },
 
-    const look =
-        control.look && typeof control.look === "object"
-            ? control.look
-            : {};
+    speed: clamp(control.speed, 0, 16, 16),
 
-    return {
-        move: {
-            x: clamp(move.x, -1, 1),
-            y: clamp(move.y, -1, 1),
-            z: clamp(move.z, -1, 1)
-        },
+    look: {
+      x: clamp(look.x, -100000, 100000),
+      y: clamp(look.y, -100000, 100000),
+      z: clamp(look.z, -100000, 100000)
+    },
 
-        speed: clamp(control.speed, 0, 16),
+    jump: control.jump === true,
 
-        look: {
-            x: clamp(look.x, -100000, 100000),
-            y: clamp(look.y, -100000, 100000),
-            z: clamp(look.z, -100000, 100000)
-        },
-
-        jump: control.jump === true,
-
-        duration: clamp(
-            control.duration,
-            0.1,
-            2,
-            1
-        )
-    };
+    duration: clamp(control.duration, 0.1, 2.5, 1)
+  };
 }
-
-// ======================================
-// LEITURA DO JSON DA IA
-// ======================================
 
 function parseAIResponse(content) {
-    let cleaned = content.trim();
+  let cleaned = String(content || "").trim();
 
-    cleaned = cleaned
-        .replace(/```json/gi, "")
-        .replace(/```/g, "")
-        .trim();
+  cleaned = cleaned
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "");
 
-    try {
-        return JSON.parse(cleaned);
-    } catch (error) {
-        const start = cleaned.indexOf("{");
-        const end = cleaned.lastIndexOf("}");
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
 
-        if (start === -1 || end <= start) {
-            throw new Error("JSON da IA inválido.");
-        }
+  if (start === -1 || end === -1) {
+    throw new Error("A IA não retornou JSON válido.");
+  }
 
-        return JSON.parse(
-            cleaned.substring(start, end + 1)
-        );
-    }
+  return JSON.parse(cleaned.slice(start, end + 1));
 }
 
-// ======================================
-// ROTAS
-// ======================================
-
 app.get("/", (req, res) => {
-    res.json({
-        online: true,
-        name: "Roblox-Groq",
-        system: "Natural AI Planning",
-        control: "Continuous Movement"
-    });
+  res.json({
+    online: true,
+    name: "Roblox-Groq",
+    system: "Natural AI Planning"
+  });
 });
 
 app.get("/health", (req, res) => {
-    res.json({
-        status: "ok"
-    });
+  res.json({ status: "ok" });
 });
-
-// ======================================
-// CONVERSA COM A IA
-// ======================================
 
 app.post("/chat", async (req, res) => {
-    try {
-        if (!GROQ_API_KEY) {
-            return res.status(500).json({
-                error: "Servidor sem configuração da API."
-            });
-        }
+  try {
+    if (!GROQ_API_KEY) {
+      return res.status(500).json({
+        error: "GROQ_API_KEY não configurada no Render."
+      });
+    }
 
-        const {
-            player,
-            message,
-            environment
-        } = req.body || {};
+    const {
+      player = "World",
+      message = "",
+      environment = {}
+    } = req.body || {};
 
-        if (
-            typeof player !== "string" ||
-            typeof message !== "string" ||
-            message.trim().length === 0 ||
-            message.length > 500
-        ) {
-            return res.status(400).json({
-                error: "Dados inválidos."
-            });
-        }
+    if (typeof message !== "string") {
+      return res.status(400).json({
+        error: "message precisa ser texto."
+      });
+    }
 
-        const safeEnvironment =
-            environment &&
-            typeof environment === "object"
-                ? environment
-                : {};
+    const playerName = String(player).slice(0, 80);
+    const userMessage = message.slice(0, 500);
 
-        const userMessage = `
-JOGADOR:
-${player.slice(0, 40)}
+    let history = memories.get(playerName) || [];
 
-AMBIENTE ATUAL DO ROBLOX:
-${JSON.stringify(safeEnvironment)}
+    const context = `
+JOGADOR: ${playerName}
 
-MENSAGEM DO JOGADOR:
-${message.trim()}
+MENSAGEM:
+${userMessage || "(Nenhuma mensagem. Decida autonomamente.)"}
 
-Analise o ambiente e decida como responder
-e quais controles utilizar.
-Retorne somente o JSON obrigatório.
+AMBIENTE OBSERVADO:
+${JSON.stringify(environment).slice(0, 12000)}
 `;
 
-        const response = await fetch(GROQ_URL, {
-            method: "POST",
+    const messages = [
+      {
+        role: "system",
+        content: SYSTEM_PROMPT
+      },
+      ...history,
+      {
+        role: "user",
+        content: context
+      }
+    ];
 
-            headers: {
-                "Authorization": `Bearer ${GROQ_API_KEY}`,
-                "Content-Type": "application/json"
-            },
-
-            body: JSON.stringify({
-                model: MODEL,
-                temperature: 0.7,
-                max_tokens: 700,
-
-                response_format: {
-                    type: "json_object"
-                },
-
-                messages: [
-                    {
-                        role: "system",
-                        content: SYSTEM_PROMPT
-                    },
-                    {
-                        role: "user",
-                        content: userMessage
-                    }
-                ]
-            })
-        });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-
-            console.error(
-                "Erro Groq:",
-                response.status,
-                errorText.slice(0, 1500)
-            );
-
-            return res.status(502).json({
-                error: "Falha ao consultar a IA."
-            });
+    const response = await fetch(GROQ_URL, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${GROQ_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: MODEL,
+        messages,
+        temperature: 0.7,
+        response_format: {
+          type: "json_object"
         }
+      })
+    });
 
-        const result = await response.json();
+    const data = await response.json();
 
-        const content =
-            result.choices?.[0]?.message?.content;
+    if (!response.ok) {
+      console.error("Erro Groq:", data);
 
-        if (
-            typeof content !== "string" ||
-            content.trim().length === 0
-        ) {
-            throw new Error("Resposta vazia da IA.");
-        }
-
-        const parsed = parseAIResponse(content);
-
-        const reply =
-            typeof parsed.reply === "string"
-                ? parsed.reply.slice(0, 450)
-                : "Estou pensando.";
-
-        const control = validateControl(parsed.control);
-
-        const output = {
-            reply: reply,
-            control: control
-        };
-
-        console.log(
-            "Resposta da IA:",
-            JSON.stringify(output)
-        );
-
-        return res.json(output);
-
-    } catch (error) {
-        console.error(
-            "Erro interno:",
-            error.message
-        );
-
-        return res.status(500).json({
-            error: "Erro interno no servidor."
-        });
+      return res.status(response.status).json({
+        error: "Erro ao consultar a inteligência artificial.",
+        details: data.error?.message || "Erro desconhecido."
+      });
     }
+
+    const content = data.choices?.[0]?.message?.content;
+
+    if (!content) {
+      throw new Error("Resposta vazia da Groq.");
+    }
+
+    const ai = parseAIResponse(content);
+
+    const reply = String(ai.reply || "Estou pensando.")
+      .slice(0, 1000);
+
+    const control = validateControl(ai.control);
+
+    history.push({
+      role: "user",
+      content: context
+    });
+
+    history.push({
+      role: "assistant",
+      content: JSON.stringify({
+        reply,
+        control
+      })
+    });
+
+    // Mantém somente as últimas 4 interações
+    history = history.slice(-8);
+
+    memories.set(playerName, history);
+
+    console.log("Decisão da IA:", {
+      player: playerName,
+      reply,
+      control
+    });
+
+    return res.json({
+      reply,
+      control
+    });
+
+  } catch (error) {
+    console.error("Erro no servidor:", error);
+
+    return res.status(500).json({
+      error: "Erro interno no Roblox-Groq.",
+      details: error.message
+    });
+  }
 });
 
-// ======================================
-// INICIAR SERVIDOR
-// ======================================
-
 app.listen(PORT, () => {
-    console.log(
-        "Roblox-Groq online na porta " + PORT
-    );
+  console.log(`Roblox-Groq online na porta ${PORT}`);
 });
